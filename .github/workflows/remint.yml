@@ -5,10 +5,15 @@ on:
   workflow_dispatch:
     inputs:
       root:
-        description: "Root solution built into the kernel"
+        description: "Root method built into the kernel"
         type: choice
         default: rksu-stock
-        options: [rksu-stock, kernelsu-next, resukisu]
+        options: [rksu-stock, kernelsu-next, bakasu]
+      selinux:
+        description: "SELinux mode"
+        type: choice
+        default: enforcing
+        options: [enforcing, permissive]
       variant:
         description: "ROM variant"
         type: choice
@@ -30,7 +35,7 @@ on:
       source_ref:
         description: "Branch or tag of the Mint source"
         default: "android-14.0"
-  # Runs once automatically when this file is pushed (stock RKSU, no OC) to prove the pipeline.
+  # Runs once automatically when this file is pushed (stock RKSU, enforcing, no OC).
   push:
     paths:
       - ".github/workflows/remint.yml"
@@ -40,6 +45,7 @@ permissions:
 
 env:
   ROOT: ${{ inputs.root || 'rksu-stock' }}
+  SELINUX: ${{ inputs.selinux || 'enforcing' }}
   VARIANT: ${{ inputs.variant || 'aosp' }}
   OC: ${{ inputs.oc && 'true' || 'false' }}
   OC_BIG: ${{ inputs.oc_big || '2600000' }}
@@ -54,7 +60,7 @@ jobs:
     steps:
       - name: Show settings
         run: |
-          echo "root=$ROOT variant=$VARIANT oc=$OC big=$OC_BIG little=$OC_LITTLE"
+          echo "root=$ROOT selinux=$SELINUX variant=$VARIANT oc=$OC big=$OC_BIG little=$OC_LITTLE"
           echo "source=$SRC_REPO @ $SRC_REF"
 
       - name: Free disk space
@@ -73,7 +79,6 @@ jobs:
           cd kernel
           git log -1 --oneline
           git submodule status || true
-          ls
 
       - name: Re Mint branding
         working-directory: kernel
@@ -106,68 +111,347 @@ jobs:
           print("OC patch applied: little=%d big=%d" % (little, big))
           PY
 
-      - name: Swap root solution
+      - name: Swap root and set Kconfig
         working-directory: kernel
         run: |
-          echo "--- how Mint wires KernelSU (before)"
-          ls -la drivers | grep -i ksu || true
-          grep -n -i "kernelsu" drivers/Makefile drivers/Kconfig || true
-          cat kernel/configs/mint_root-kernelsu.config || true
+          set -e
+          cfg=kernel/configs/mint_root-kernelsu.config
+          echo "--- Mint root config fragment (before)"; cat "$cfg" || true
+          [ -n "$(tail -c1 "$cfg")" ] && echo >> "$cfg"
+          set_cfg() { sed -i "/^CONFIG_$1=/d;/^# CONFIG_$1 is not set/d" "$cfg"; echo "CONFIG_$1=$2" >> "$cfg"; }
           case "$ROOT" in
             rksu-stock)
               echo "Keeping Mint's stock RKSU submodule" ;;
-            resukisu|kernelsu-next)
-              if [ "$ROOT" = "resukisu" ]; then
+            kernelsu-next|bakasu)
+              if [ "$ROOT" = "bakasu" ]; then
                 repo="https://github.com/ReSukiSU/ReSukiSU.git"; branch="main"
               else
                 repo="https://github.com/KernelSU-Next/KernelSU-Next.git"; branch="legacy"
               fi
               rm -rf KernelSU
               git clone --depth 1 -b "$branch" "$repo" KernelSU
+              git -C KernelSU log -1 --oneline
               if [ -L drivers/kernelsu ]; then ln -sfn ../KernelSU/kernel drivers/kernelsu; fi
-              # keep build.sh from resetting the submodule to Mint's RKSU commit
+              # keep build.sh from resetting the submodule back to Mint's RKSU commit
               sed -i '/git submodule update --init "\$TOP\/KernelSU"/d' build.sh
-              {
-                echo "CONFIG_KSU=y"
-                [ "$ROOT" = "resukisu" ] && echo "CONFIG_KSU_MANUAL_HOOK=y"
-              } >> kernel/configs/mint_root-kernelsu.config
-              echo "Root solution: $ROOT ($repo @ $branch)" ;;
+              set_cfg KSU y
+              set_cfg KSU_MANUAL_HOOK y
+              if [ "$ROOT" = "bakasu" ]; then
+                for sym in $(grep -ho "config KSU_MANUAL_HOOK_AUTO_[A-Z_]*" KernelSU/kernel/Kconfig | awk '{print $2}'); do
+                  echo "enable $sym"; set_cfg "$sym" y
+                done
+              fi
+              echo "Root method: $ROOT ($repo @ $branch)" ;;
           esac
+          echo "--- Mint root config fragment (after)"; cat "$cfg"
 
-      - name: Report KernelSU hooks
-        working-directory: kernel
+      - name: Write hook migrator
         run: |
-          for f in fs/exec.c fs/open.c fs/stat.c fs/read_write.c kernel/reboot.c kernel/sys.c drivers/input/input.c; do
-            if [ -f "$f" ]; then
-              n=$(grep -c "ksu_" "$f" || true)
-              m=$(grep -c "CONFIG_KSU_MANUAL_HOOK" "$f" || true)
-              echo "$f  ksu_refs=$n  manual_hook_guards=$m"
-            else
-              echo "$f  (missing)"
-            fi
-          done
-          if [ "$ROOT" = "resukisu" ]; then
-            echo "NOTE: ReSukiSU checks every hook and uses CONFIG_KSU_MANUAL_HOOK guards."
-            echo "If the build fails here, send the failing step log."
-          fi
+          mkdir -p tools
+          cat > tools/hooks.py <<'PYEOF'
+          #!/usr/bin/env python3
+          """KernelSU hook migration for the Mint 4.14 source tree.
+
+          usage: hooks.py <root> <kernel_dir>
+            root = kernelsu-next | bakasu
+
+          kernelsu-next  keep Mint's classic hooks, make sure the sys_reboot hook exists
+                         (KernelSU-Next legacy refuses to build without it).
+          bakasu         remove the old RKSU style hooks (ksu_vfs_read_hook etc.) and insert the
+                         BakaSU manual-integrate hooks:  execve, faccessat, stat (+newfstat ret),
+                         sys_read, sys_reboot.  setuid / input are handled by the AUTO Kconfig hooks.
+          Every step prints OK / SKIP / WARN so the build log shows what happened.
+          """
+          import os
+          import re
+          import sys
+
+          root, kdir = sys.argv[1], sys.argv[2]
+          os.chdir(kdir)
+          problems = []
+
+
+          def rd(p):
+              return open(p, encoding="utf-8", errors="surrogateescape").read()
+
+
+          def wr(p, s):
+              open(p, "w", encoding="utf-8", errors="surrogateescape").write(s)
+
+
+          def log(kind, msg):
+              print("[%s] %s" % (kind, msg))
+              if kind in ("WARN", "FAIL"):
+                  problems.append(msg)
+
+
+          def find_proto(name):
+              """Return the parameter text of the driver's definition/declaration of <name>."""
+              pat = re.compile(r"\b%s\s*\(([^;{)]*)\)\s*[;{]" % re.escape(name))
+              for dp, _, fs in os.walk("KernelSU/kernel"):
+                  for f in fs:
+                      if f.endswith((".c", ".h")):
+                          m = pat.search(rd(os.path.join(dp, f)))
+                          if m:
+                              return " ".join(m.group(1).split())
+              return None
+
+
+          def nparams(proto):
+              return 0 if not proto or proto.strip() == "void" else proto.count(",") + 1
+
+
+          def find_def(name):
+              """Return (return_type, params) of the driver's definition of <name>, or None."""
+              pat = re.compile(r"(?m)^[ \t]*(?:__attribute__\(\([^)]*\)\)\s*)*((?:[\w]+[ \t\*]+)+?)\*?\b%s\s*\(([^;{)]*)\)\s*\{" % re.escape(name))
+              for dp, _, fs in os.walk("KernelSU/kernel"):
+                  for f in fs:
+                      if f.endswith(".c"):
+                          m = pat.search(rd(os.path.join(dp, f)))
+                          if m:
+                              ret = " ".join(w for w in m.group(1).split() if w not in ("static", "inline", "noinline"))
+                              return ret.strip() or "int", " ".join(m.group(2).split())
+              return None
+
+
+          def decl(name, fb_ret, fb_params, expect):
+              d = find_def(name)
+              if d is None:
+                  log("WARN", "no driver definition found for %s; using the documented prototype" % name)
+                  ret, params = fb_ret, fb_params
+              else:
+                  ret, params = d
+                  if nparams(params) != expect:
+                      log("WARN", "%s has %d parameters in the driver, expected %d: (%s)" % (name, nparams(params), expect, params))
+              return "extern %s %s(%s);\n" % (ret, name, params)
+
+
+          def strip_ksu_blocks(text):
+              """Remove '#ifdef CONFIG_KSU...' blocks (keeping a possible #else part)."""
+              lines, out, i, removed = text.split("\n"), [], 0, 0
+              start = re.compile(r"\s*#\s*(ifdef\s+CONFIG_KSU\w*|if\s+defined\s*\(\s*CONFIG_KSU\w*\s*\)\s*)\s*$")
+              while i < len(lines):
+                  if start.match(lines[i]):
+                      depth, j, else_idx = 1, i + 1, None
+                      while j < len(lines) and depth > 0:
+                          s = lines[j].strip()
+                          if re.match(r"#\s*(if|ifdef|ifndef)\b", s):
+                              depth += 1
+                          elif re.match(r"#\s*endif\b", s):
+                              depth -= 1
+                          elif depth == 1 and re.match(r"#\s*else\b", s):
+                              else_idx = j
+                          j += 1
+                      if else_idx is not None:
+                          out.extend(lines[else_idx + 1:j - 1])
+                      removed += 1
+                      i = j
+                      continue
+                  out.append(lines[i])
+                  i += 1
+              return "\n".join(out), removed
+
+
+          def func_span(src, header_regex):
+              """Return (start, end) of the function whose header matches header_regex (end = closing brace)."""
+              m = re.search(header_regex, src)
+              if not m:
+                  return None
+              brace = src.find("{", m.end())
+              if brace < 0:
+                  return None
+              depth, k = 0, brace
+              while k < len(src):
+                  if src[k] == "{":
+                      depth += 1
+                  elif src[k] == "}":
+                      depth -= 1
+                      if depth == 0:
+                          return m.start(), k + 1
+                  k += 1
+              return None
+
+
+          def insert_in_func(src, header_regex, anchor_regex, text, where="before", all_matches=False):
+              sp = func_span(src, header_regex)
+              if not sp:
+                  return src, False
+              body = src[sp[0]:sp[1]]
+              m = re.search(anchor_regex, body)
+              if not m:
+                  return src, False
+              pos = m.start() if where == "before" else m.end()
+              body = body[:pos] + text + body[pos:]
+              return src[:sp[0]] + body + src[sp[1]:], True
+
+
+          def insert_before_header(src, header_regex, text):
+              m = re.search(header_regex, src)
+              if not m:
+                  return src, False
+              return src[:m.start()] + text + src[m.start():], True
+
+
+          def patch_file(path, steps, strip=True):
+              if not os.path.exists(path):
+                  log("WARN", "%s missing" % path)
+                  return
+              src = rd(path)
+              if strip:
+                  src, n = strip_ksu_blocks(src)
+                  if n:
+                      log("OK", "%s: removed %d old KSU block(s)" % (path, n))
+              for name, fn in steps:
+                  src, ok = fn(src)
+                  log("OK" if ok else "WARN", "%s: %s" % (path, name))
+              left = [l for l in src.split("\n") if "ksu_" in l and "KSU_MANUAL_HOOK" not in l
+                      and "extern" not in l and "ksu_handle" not in l and "ksu_init_rc_hook" not in l]
+              for l in left[:5]:
+                  log("WARN", "%s: leftover old KSU line: %s" % (path, l.strip()))
+              wr(path, src)
+
+
+          H = "#ifdef CONFIG_KSU_MANUAL_HOOK\n"
+          E = "#endif\n"
+
+          # ------------------------------------------------------------------ bakasu
+          def do_bakasu():
+              def exec_steps(src):
+                  ext = (H + decl("ksu_handle_execveat", "int", "int *fd, struct filename **filename_ptr, void *argv, void *envp, int *flags", 5)
+                         + E + "\n")
+                  call = H + "\tksu_handle_execveat((int *)AT_FDCWD, &filename, &argv, &envp, 0);\n" + E
+                  src, a = insert_before_header(src, r"(?m)^int do_execve\(struct filename \*filename,", "\n" + ext)
+                  src, b = insert_in_func(src, r"(?m)^int do_execve\(struct filename \*filename,",
+                                          r"\treturn do_execveat_common\(AT_FDCWD, filename, argv, envp, 0\);", call)
+                  src, c = insert_in_func(src, r"(?m)^static int compat_do_execve\(struct filename \*filename,",
+                                          r"\treturn do_execveat_common\(AT_FDCWD, filename, argv, envp, 0\);", call)
+                  return src, a and b and c
+
+              def open_steps(src):
+                  ext = (H + decl("ksu_handle_faccessat", "int", "int *dfd, const char __user **filename_user, int *mode, int *flags", 4)
+                         + E + "\n")
+                  call = "\n" + H + "\tksu_handle_faccessat(&dfd, &filename, &mode, NULL);\n" + E
+                  hdr = r"(?m)^SYSCALL_DEFINE3\(faccessat, int, dfd, const char __user \*, filename, int, mode\)"
+                  src, a = insert_before_header(src, hdr, "\n" + ext)
+                  src, b = insert_in_func(src, hdr, r"\n\tif \(mode & ~S_IRWXO\)", call)
+                  return src, a and b
+
+              def stat_steps(src):
+                  ext = (H + decl("ksu_handle_stat", "int", "int *dfd, const char __user **filename_user, int *flags", 3)
+                         + decl("ksu_handle_newfstat_ret", "void", "unsigned int *fd, struct stat __user **statbuf_ptr", 2)
+                         + E + "\n")
+                  src, a = insert_before_header(src, r"(?m)^#if !defined\(__ARCH_WANT_STAT64\) \|\| defined\(__ARCH_WANT_SYS_NEWFSTATAT\)", "\n" + ext)
+                  src, b = insert_in_func(src, r"(?m)^SYSCALL_DEFINE4\(newfstatat,", r"\terror = vfs_fstatat\(dfd, filename, &stat, flag\);",
+                                          H + "\tksu_handle_stat(&dfd, &filename, &flag);\n" + E)
+                  src, c = insert_in_func(src, r"(?m)^SYSCALL_DEFINE2\(newfstat,", r"\n\treturn error;",
+                                          "\n" + H + "\tksu_handle_newfstat_ret(&fd, &statbuf);\n" + E)
+                  return src, a and b and c
+
+              def read_steps(src):
+                  if not any("ksu_init_rc_hook" in rd(os.path.join(dp, f)) for dp, _, fs in os.walk("KernelSU/kernel")
+                             for f in fs if f.endswith(".c")):
+                      log("WARN", "driver does not define ksu_init_rc_hook")
+                  ext = (H + "extern bool ksu_init_rc_hook __read_mostly;\n"
+                         + decl("ksu_handle_sys_read", "int", "unsigned int fd, char __user **buf_ptr, size_t *count_ptr", 3)
+                         + E + "\n")
+                  hdr = r"(?m)^SYSCALL_DEFINE3\(read, unsigned int, fd, char __user \*, buf, size_t, count\)"
+                  call = H + "\tif (unlikely(ksu_init_rc_hook))\n\t\tksu_handle_sys_read(fd, &buf, &count);\n" + E
+                  src, a = insert_before_header(src, hdr, "\n" + ext)
+                  src, b = insert_in_func(src, hdr, r"\tif \(f\.file\) \{", call)
+                  return src, a and b
+
+              def reboot_steps(src):
+                  return reboot_patch(src)
+
+              patch_file("fs/exec.c", [("execve hook", exec_steps)])
+              patch_file("fs/open.c", [("faccessat hook", open_steps)])
+              patch_file("fs/stat.c", [("stat + newfstat ret hooks", stat_steps)])
+              patch_file("fs/read_write.c", [("sys_read hook", read_steps)])
+              patch_file("kernel/reboot.c", [("sys_reboot hook", reboot_steps)])
+              for p in ("kernel/sys.c", "drivers/input/input.c"):
+                  if os.path.exists(p):
+                      s, n = strip_ksu_blocks(rd(p))
+                      if n:
+                          wr(p, s)
+                          log("OK", "%s: removed %d old KSU block(s) (setuid/input now use the AUTO hooks)" % (p, n))
+
+
+          # ------------------------------------------------------------ sys_reboot hook
+          def reboot_patch(src):
+              if "ksu_handle_sys_reboot" in src:
+                  return src, True
+              proto = find_proto("ksu_handle_sys_reboot")
+              if proto is None:
+                  log("WARN", "driver has no ksu_handle_sys_reboot prototype; using the documented one")
+                  proto = "int magic1, int magic2, unsigned int cmd, void __user **arg"
+              elif nparams(proto) != 4:
+                  log("WARN", "unexpected ksu_handle_sys_reboot prototype: (%s)" % proto)
+              last = proto.split(",")[-1]
+              arg_expr = "&arg" if "**" in last else "arg"
+              ext = H + "extern int ksu_handle_sys_reboot(%s);\n" % proto + E + "\n"
+              hdr = r"(?m)^SYSCALL_DEFINE4\(reboot, int, magic1, int, magic2, unsigned int, cmd,"
+              call = H + "\tksu_handle_sys_reboot(magic1, magic2, cmd, %s);\n" % arg_expr + E + "\n"
+              src, a = insert_before_header(src, hdr, "\n" + ext)
+              src, b = insert_in_func(src, hdr, r"\t/\* We only trust the superuser with rebooting the system\. \*/", call)
+              return src, a and b
+
+
+          def do_next():
+              # Mint's RKSU hooks use the classic names; KernelSU-Next legacy is built with
+              # CONFIG_KSU_MANUAL_HOOK and additionally requires the sys_reboot hook.
+              patch_file("kernel/reboot.c", [("sys_reboot hook", reboot_patch)], strip=False)
+              print("--- other KSU hooks already present in the source:")
+              for p in ("fs/exec.c", "fs/open.c", "fs/stat.c", "fs/read_write.c", "kernel/sys.c",
+                        "drivers/input/input.c", "security/selinux/hooks.c", "security/commoncap.c"):
+                  if os.path.exists(p):
+                      names = sorted(set(re.findall(r"\bksu_\w+", rd(p))))
+                      print("  %-26s %s" % (p, ", ".join(names) or "-"))
+
+
+          if root == "bakasu":
+              do_bakasu()
+          elif root == "kernelsu-next":
+              do_next()
+          else:
+              print("nothing to do for root=%s" % root)
+
+          print("\nSummary: %d problem(s)" % len(problems))
+          for p in problems:
+              print(" - " + p)
+          PYEOF
+
+      - name: Migrate KernelSU hooks
+        if: ${{ env.ROOT != 'rksu-stock' }}
+        run: |
+          python3 tools/hooks.py "$ROOT" kernel 2>&1 | tee hooks.log
+          cd kernel
+          echo "--- remaining ksu references in core files"
+          grep -n "ksu_" fs/exec.c fs/open.c fs/stat.c fs/read_write.c kernel/reboot.c kernel/sys.c drivers/input/input.c 2>/dev/null | head -60 || true
+          git diff --stat | tail -15 || true
 
       - name: Build kernel
         working-directory: kernel
         run: |
+          set -o pipefail
           chmod +x build.sh
-          ./build.sh -d a50 -v "$VARIANT" -a 12 -k -c 2>&1 | tee build.log
+          flags="-d a50 -v $VARIANT -a 12 -k -c"
+          if [ "$SELINUX" = "permissive" ]; then flags="$flags -p"; fi
+          echo "build.sh $flags"
+          ./build.sh $flags 2>&1 | tee build.log
 
       - name: Upload zip
         uses: actions/upload-artifact@v4
         with:
-          name: Re-Mint-${{ env.ROOT }}-${{ env.VARIANT }}
+          name: Re-Mint-${{ env.ROOT }}-${{ env.SELINUX }}-${{ env.VARIANT }}
           path: kernel/out/*.zip
           if-no-files-found: error
 
-      - name: Upload build log
+      - name: Upload logs
         if: ${{ always() }}
         uses: actions/upload-artifact@v4
         with:
-          name: build-log
-          path: kernel/build.log
+          name: build-log-${{ env.ROOT }}
+          path: |
+            kernel/build.log
+            hooks.log
           if-no-files-found: ignore
