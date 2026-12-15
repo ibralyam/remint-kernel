@@ -1,6 +1,7 @@
 name: Re-Mint build
 
 # Standalone repo: only this file is needed. The Mint source is cloned at build time.
+# SUSFS is applied in EVERY root variant (not optional).
 on:
   workflow_dispatch:
     inputs:
@@ -8,7 +9,24 @@ on:
         description: "Root method built into the kernel"
         type: choice
         default: rksu-stock
-        options: [rksu-stock, kernelsu-next, bakasu]
+        options: [rksu-stock, kernelsu-next, sukisu-nova, resukisu, bakasu]
+      ksu_ref:
+        description: "Override the root repo ref (branch/tag/commit). Empty = recommended default"
+        default: ""
+      susfs_repo:
+        description: "SUSFS patch repository"
+        default: "https://gitlab.com/simonpunk/susfs4ksu.git"
+      susfs_ref:
+        description: "SUSFS branch/tag (non-GKI 4.14 patches live on kernel-4.14)"
+        default: "kernel-4.14"
+      susfs_strict:
+        description: "Fail the run when a SUSFS patch hunk is rejected"
+        type: boolean
+        default: true
+      dry_run:
+        description: "Stop after patching + config (no kernel build, ~3 min) to test a combination"
+        type: boolean
+        default: false
       selinux:
         description: "SELinux mode"
         type: choice
@@ -35,7 +53,7 @@ on:
       source_ref:
         description: "Branch or tag of the Mint source"
         default: "android-14.0"
-  # Runs once automatically when this file is pushed (stock RKSU, enforcing, no OC).
+  # Runs once automatically when this file is pushed: dry run, stock RKSU + SUSFS.
   push:
     paths:
       - ".github/workflows/remint.yml"
@@ -45,6 +63,11 @@ permissions:
 
 env:
   ROOT: ${{ inputs.root || 'rksu-stock' }}
+  KSU_REF: ${{ inputs.ksu_ref || '' }}
+  SUSFS_REPO: ${{ inputs.susfs_repo || 'https://gitlab.com/simonpunk/susfs4ksu.git' }}
+  SUSFS_REF: ${{ inputs.susfs_ref || 'kernel-4.14' }}
+  SUSFS_STRICT: ${{ inputs.susfs_strict == false && 'false' || 'true' }}
+  DRY_RUN: ${{ (github.event_name == 'push' || inputs.dry_run) && 'true' || 'false' }}
   SELINUX: ${{ inputs.selinux || 'enforcing' }}
   VARIANT: ${{ inputs.variant || 'aosp' }}
   OC: ${{ inputs.oc && 'true' || 'false' }}
@@ -60,7 +83,8 @@ jobs:
     steps:
       - name: Show settings
         run: |
-          echo "root=$ROOT selinux=$SELINUX variant=$VARIANT oc=$OC big=$OC_BIG little=$OC_LITTLE"
+          echo "root=$ROOT ksu_ref='$KSU_REF' selinux=$SELINUX variant=$VARIANT oc=$OC dry_run=$DRY_RUN"
+          echo "susfs=$SUSFS_REPO @ $SUSFS_REF strict=$SUSFS_STRICT"
           echo "source=$SRC_REPO @ $SRC_REF"
 
       - name: Free disk space
@@ -71,89 +95,17 @@ jobs:
       - name: Install build dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y libelf-dev bzip2 bc p7zip-full jq git python3 python-is-python3 zip cpio
+          sudo apt-get install -y libelf-dev bzip2 bc p7zip-full jq git python3 python-is-python3 zip cpio patch
 
-      - name: Clone Mint source
-        run: |
-          git clone --depth 1 -b "$SRC_REF" "https://github.com/$SRC_REPO" kernel
-          cd kernel
-          git log -1 --oneline
-          git submodule status || true
-
-      - name: Re Mint branding
-        working-directory: kernel
-        run: |
-          sed -i 's/ - Mint \$KERNEL_BUILD_VERSION/ - Re: Mint $KERNEL_BUILD_VERSION/; s/ - Mint Beta \$GITHUB_RUN_NUMBER/ - Re: Mint $GITHUB_RUN_NUMBER/; s/Clembot/ibralyam/; s/Lumiose-CI/Re-Mint-CI/' build.sh
-          grep -n 'LOCALVERSION=\|KBUILD_BUILD' build.sh | head
-
-      - name: Overclock source patch
-        if: ${{ env.OC == 'true' }}
-        working-directory: kernel
-        run: |
-          python3 - "$OC_BIG" "$OC_LITTLE" <<'PY'
-          import re, sys
-          big = int(sys.argv[1]); little = int(sys.argv[2])
-          path = "drivers/cpufreq/exynos-acme.c"
-          src = open(path, encoding="utf-8").read()
-          if "REMINT_OC" in src:
-              print("OC patch already applied"); sys.exit(0)
-          m = re.search(r"need-awake", src)
-          if not m:
-              sys.exit("ERROR: 'need-awake' not found - source layout differs")
-          n = re.search(r"need_awake\s*=\s*true\s*;", src[m.end():])
-          if not n:
-              sys.exit("ERROR: 'need_awake = true;' not found")
-          pos = m.end() + n.end()
-          patch = ("\n\t/* REMINT_OC: frequency ceiling (little = domain 0, big = domain 1) */\n"
-                   "\tif (domain->id == 0)\n\t\tdomain->max_freq = %d;\n"
-                   "\telse if (domain->id == 1)\n\t\tdomain->max_freq = %d;\n") % (little, big)
-          open(path, "w", encoding="utf-8").write(src[:pos] + patch + src[pos:])
-          print("OC patch applied: little=%d big=%d" % (little, big))
-          PY
-
-      - name: Swap root and set Kconfig
-        working-directory: kernel
-        run: |
-          set -e
-          cfg=kernel/configs/mint_root-kernelsu.config
-          echo "--- Mint root config fragment (before)"; cat "$cfg" || true
-          [ -n "$(tail -c1 "$cfg")" ] && echo >> "$cfg"
-          set_cfg() { sed -i "/^CONFIG_$1=/d;/^# CONFIG_$1 is not set/d" "$cfg"; echo "CONFIG_$1=$2" >> "$cfg"; }
-          case "$ROOT" in
-            rksu-stock)
-              echo "Keeping Mint's stock RKSU submodule" ;;
-            kernelsu-next|bakasu)
-              if [ "$ROOT" = "bakasu" ]; then
-                repo="https://github.com/ReSukiSU/ReSukiSU.git"; branch="main"
-              else
-                repo="https://github.com/KernelSU-Next/KernelSU-Next.git"; branch="legacy"
-              fi
-              rm -rf KernelSU
-              git clone --depth 1 -b "$branch" "$repo" KernelSU
-              git -C KernelSU log -1 --oneline
-              if [ -L drivers/kernelsu ]; then ln -sfn ../KernelSU/kernel drivers/kernelsu; fi
-              # keep build.sh from resetting the submodule back to Mint's RKSU commit
-              sed -i '/git submodule update --init "\$TOP\/KernelSU"/d' build.sh
-              set_cfg KSU y
-              set_cfg KSU_MANUAL_HOOK y
-              if [ "$ROOT" = "bakasu" ]; then
-                for sym in $(grep -ho "config KSU_MANUAL_HOOK_AUTO_[A-Z_]*" KernelSU/kernel/Kconfig | awk '{print $2}'); do
-                  echo "enable $sym"; set_cfg "$sym" y
-                done
-              fi
-              echo "Root method: $ROOT ($repo @ $branch)" ;;
-          esac
-          echo "--- Mint root config fragment (after)"; cat "$cfg"
-
-      - name: Write hook migrator
+      - name: Write helper tools
         run: |
           mkdir -p tools
-          cat > tools/hooks.py <<'PYEOF'
+          cat > tools/hooks.py <<'PYEOF1'
           #!/usr/bin/env python3
           """KernelSU hook migration for the Mint 4.14 source tree.
 
           usage: hooks.py <root> <kernel_dir>
-            root = kernelsu-next | bakasu
+            root = kernelsu-next | bakasu | resukisu | sukisu-nova  (the last three share the BakaSU style hooks)
 
           kernelsu-next  keep Mint's classic hooks, make sure the sys_reboot hook exists
                          (KernelSU-Next legacy refuses to build without it).
@@ -311,7 +263,12 @@ jobs:
               wr(path, src)
 
 
-          H = "#ifdef CONFIG_KSU_MANUAL_HOOK\n"
+          # KSU_HOOK_GUARD=susfs : the driver's Kconfig makes KSU_SUSFS the hook-method choice, so the
+          # inserted hooks must also be active when only CONFIG_KSU_SUSFS is selected.
+          if os.environ.get("KSU_HOOK_GUARD") == "susfs":
+              H = "#if defined(CONFIG_KSU_MANUAL_HOOK) || defined(CONFIG_KSU_SUSFS)\n"
+          else:
+              H = "#ifdef CONFIG_KSU_MANUAL_HOOK\n"
           E = "#endif\n"
 
           # ------------------------------------------------------------------ bakasu
@@ -408,7 +365,7 @@ jobs:
                       print("  %-26s %s" % (p, ", ".join(names) or "-"))
 
 
-          if root == "bakasu":
+          if root in ("bakasu", "resukisu", "sukisu-nova"):
               do_bakasu()
           elif root == "kernelsu-next":
               do_next()
@@ -418,18 +375,241 @@ jobs:
           print("\nSummary: %d problem(s)" % len(problems))
           for p in problems:
               print(" - " + p)
-          PYEOF
+          PYEOF1
+          cat > tools/kconfig_probe.py <<'PYEOF2'
+          #!/usr/bin/env python3
+          """Inspect a KernelSU Kconfig.
+          usage: kconfig_probe.py <Kconfig>                 -> JSON on stdout
+                 kconfig_probe.py <Kconfig> has <SYMBOL>     -> exit 0 if the symbol exists, 1 otherwise
+                 kconfig_probe.py <Kconfig> coupled          -> prints true/false
+                 kconfig_probe.py <Kconfig> list <auto_hooks|susfs_features>   -> one symbol per line
+
+          coupled   True when KSU_SUSFS and KSU_MANUAL_HOOK are alternatives of the same `choice`
+                    (the SUSFS "inline hook" mode replaces the manual hook mode).
+          """
+          import json, re, sys
+
+          txt = open(sys.argv[1], encoding="utf-8", errors="replace").read()
+          syms, choices, inchoice = [], [], False
+          for line in txt.split("\n"):
+              s = line.strip()
+              m = re.match(r"config\s+(\w+)", s)
+              if m:
+                  syms.append(m.group(1))
+                  if inchoice:
+                      choices[-1].append(m.group(1))
+              elif s.startswith("choice"):
+                  inchoice = True
+                  choices.append([])
+              elif s.startswith("endchoice"):
+                  inchoice = False
+          out = {
+              "has_manual_hook": "KSU_MANUAL_HOOK" in syms,
+              "has_susfs": "KSU_SUSFS" in syms,
+              "coupled": any("KSU_SUSFS" in c and "KSU_MANUAL_HOOK" in c for c in choices),
+              "auto_hooks": [x for x in syms if x.startswith("KSU_MANUAL_HOOK_AUTO_")],
+              "susfs_features": [x for x in syms if x.startswith("KSU_SUSFS_")],
+          }
+          allsyms = set(syms)
+          if len(sys.argv) > 3 and sys.argv[2] == "has":
+              sys.exit(0 if sys.argv[3] in allsyms else 1)
+          if len(sys.argv) > 2 and sys.argv[2] == "coupled":
+              print("true" if out["coupled"] else "false")
+              sys.exit(0)
+          if len(sys.argv) > 3 and sys.argv[2] == "list":
+              print("\n".join(out[sys.argv[3]]))
+              sys.exit(0)
+          print(json.dumps(out))
+          PYEOF2
+          cat > tools/apply_susfs.sh <<'SHEOF'
+          #!/usr/bin/env bash
+          # usage: apply_susfs.sh <kernel_dir> <root> <susfs_repo> <susfs_ref> <strict:true|false>
+          # Applies the SUSFS kernel-side patch (fs/ + include/linux/ + 50_add_susfs_in_kernel-*.patch) and,
+          # for roots that do not carry SUSFS themselves (rksu-stock, kernelsu-next), 10_enable_susfs_for_ksu.patch.
+          set -uo pipefail
+          K="$(cd "$1" && pwd)"; ROOT="$2"; REPO="$3"; REF="$4"; STRICT="${5:-true}"
+          W="$(pwd)"
+          rm -rf "$W/susfs" "$W/susfs_rejects"; mkdir -p "$W/susfs_rejects"
+          git clone --depth 1 -b "$REF" "$REPO" "$W/susfs" || { echo "FAIL: cannot clone SUSFS ($REPO @ $REF)"; exit 2; }
+          P="$W/susfs/kernel_patches"
+          echo "--- SUSFS kernel_patches:"; ls -R "$P" | head -40
+          ver=$(grep -rh "define SUSFS_VERSION" "$P" 2>/dev/null | head -1)
+          echo "SUSFS version: ${ver:-unknown}"
+          KP=$(ls "$P"/50_add_susfs_in_kernel-*.patch 2>/dev/null | head -1)
+          [ -n "$KP" ] || { echo "FAIL: no 50_add_susfs_in_kernel-*.patch in $REF"; exit 2; }
+          echo "kernel patch: $(basename "$KP")"
+
+          cp -v "$P"/fs/* "$K/fs/"
+          cp -v "$P"/include/linux/* "$K/include/linux/"
+
+          fail=0
+          run_patch() {   # <dir> <patchfile> <label>
+            local dir="$1" pf="$2" label="$3"
+            ( cd "$dir" && patch -p1 -F3 --no-backup-if-mismatch --dry-run < "$pf" > "$W/susfs_$label.dry.log" 2>&1 ); local drc=$?
+            ( cd "$dir" && patch -p1 -F3 --no-backup-if-mismatch < "$pf" > "$W/susfs_$label.log" 2>&1 ); local rc=$?
+            echo "[$label] dry-run rc=$drc, apply rc=$rc"
+            grep -E "FAILED|rejects|Hunk #[0-9]+ FAILED|can't find file" "$W/susfs_$label.log" | head -40
+            local rej; rej=$(cd "$dir" && find . -name '*.rej' | head -100)
+            if [ -n "$rej" ]; then
+              echo "[$label] rejected hunks in:"; echo "$rej"
+              ( cd "$dir" && for r in $rej; do mkdir -p "$W/susfs_rejects/$label/$(dirname "$r")"; mv "$r" "$W/susfs_rejects/$label/$r"; done )
+              fail=1
+            elif [ $rc -ne 0 ]; then
+              fail=1
+            fi
+          }
+          run_patch "$K" "$KP" kernel
+
+          case "$ROOT" in
+            rksu-stock|kernelsu-next)
+              KSP="$P/KernelSU/10_enable_susfs_for_ksu.patch"
+              if [ -f "$KSP" ]; then run_patch "$K/KernelSU" "$KSP" ksu
+              else echo "WARN: $KSP missing"; fail=1; fi ;;
+            *)
+              echo "Root '$ROOT' carries its own SUSFS integration: no 10_enable_susfs_for_ksu.patch" ;;
+          esac
+
+          echo "SUSFS_RESULT=$fail"
+          if [ "$fail" -ne 0 ] && [ "$STRICT" = "true" ]; then
+            echo "FAIL: SUSFS patching had rejects (strict mode). See the susfs-rejects artifact."
+            exit 3
+          fi
+          exit 0
+          SHEOF
+          chmod +x tools/apply_susfs.sh
+          python3 -m py_compile tools/hooks.py tools/kconfig_probe.py
+          bash -n tools/apply_susfs.sh
+
+      - name: Clone Mint source
+        run: |
+          git clone --depth 1 -b "$SRC_REF" "https://github.com/$SRC_REPO" kernel
+          cd kernel
+          git log -1 --oneline
+          git submodule status || true
+
+      - name: Re Mint branding
+        working-directory: kernel
+        run: |
+          sed -i 's/ - Mint \$KERNEL_BUILD_VERSION/ - Re: Mint $KERNEL_BUILD_VERSION/; s/ - Mint Beta \$GITHUB_RUN_NUMBER/ - Re: Mint $GITHUB_RUN_NUMBER/; s/Clembot/ibralyam/; s/Lumiose-CI/Re-Mint-CI/' build.sh
+          grep -n 'LOCALVERSION=\|KBUILD_BUILD' build.sh | head
+
+      - name: Overclock source patch
+        if: ${{ env.OC == 'true' }}
+        working-directory: kernel
+        run: |
+          python3 - "$OC_BIG" "$OC_LITTLE" <<'PY'
+          import re, sys
+          big = int(sys.argv[1]); little = int(sys.argv[2])
+          path = "drivers/cpufreq/exynos-acme.c"
+          src = open(path, encoding="utf-8").read()
+          if "REMINT_OC" in src:
+              print("OC patch already applied"); sys.exit(0)
+          m = re.search(r"need-awake", src)
+          if not m:
+              sys.exit("ERROR: 'need-awake' not found - source layout differs")
+          n = re.search(r"need_awake\s*=\s*true\s*;", src[m.end():])
+          if not n:
+              sys.exit("ERROR: 'need_awake = true;' not found")
+          pos = m.end() + n.end()
+          patch = ("\n\t/* REMINT_OC: frequency ceiling (little = domain 0, big = domain 1) */\n"
+                   "\tif (domain->id == 0)\n\t\tdomain->max_freq = %d;\n"
+                   "\telse if (domain->id == 1)\n\t\tdomain->max_freq = %d;\n") % (little, big)
+          open(path, "w", encoding="utf-8").write(src[:pos] + patch + src[pos:])
+          print("OC patch applied: little=%d big=%d" % (little, big))
+          PY
+
+      - name: Install root method
+        working-directory: kernel
+        run: |
+          set -e
+          echo "--- how Mint wires KernelSU (before)"
+          ls -la drivers | grep -i ksu || true
+          grep -n -i "kernelsu" drivers/Makefile drivers/Kconfig || true
+          # build.sh must not reset the KernelSU directory after we patched it
+          sed -i '/git submodule update --init "\$TOP\/KernelSU"/d' build.sh
+          case "$ROOT" in
+            rksu-stock)
+              git submodule update --init --depth 1 KernelSU
+              ;;
+            kernelsu-next)
+              rm -rf KernelSU
+              git clone --depth 1 -b "${KSU_REF:-legacy}" https://github.com/KernelSU-Next/KernelSU-Next.git KernelSU
+              ;;
+            sukisu-nova)
+              rm -rf KernelSU
+              git clone --depth 1 -b "${KSU_REF:-builtin}" https://github.com/SukiSU-Nova/SukiSU-Nova.git KernelSU
+              ;;
+            resukisu)
+              # newest ReSukiSU before the 2026-10-05 rename to BakaSU (keeps the multi-manager support)
+              rm -rf KernelSU
+              if [ -n "$KSU_REF" ]; then
+                git clone -b "$KSU_REF" https://github.com/ReSukiSU/ReSukiSU.git KernelSU
+              elif git clone --depth 1 -b v4.2.0-rc3 https://github.com/ReSukiSU/ReSukiSU.git KernelSU; then
+                echo "pinned tag v4.2.0-rc3"
+              else
+                git clone --shallow-since=2026-08-01 https://github.com/ReSukiSU/ReSukiSU.git KernelSU
+                c=$(git -C KernelSU rev-list -1 --before="2026-10-05 00:00" HEAD)
+                git -C KernelSU checkout -q "$c"
+              fi
+              ;;
+            bakasu)
+              rm -rf KernelSU
+              git clone --depth 1 -b "${KSU_REF:-main}" https://github.com/ReSukiSU/ReSukiSU.git KernelSU
+              ;;
+          esac
+          git -C KernelSU log -1 --oneline || true
+          if [ -L drivers/kernelsu ]; then ln -sfn ../KernelSU/kernel drivers/kernelsu; fi
+          ls KernelSU | head -20
+
+      - name: Apply SUSFS (every root)
+        run: |
+          set -o pipefail
+          tools/apply_susfs.sh kernel "$ROOT" "$SUSFS_REPO" "$SUSFS_REF" "$SUSFS_STRICT" 2>&1 | tee susfs.log
+
+      - name: Configure root and SUSFS
+        working-directory: kernel
+        run: |
+          set -e
+          cfg=kernel/configs/mint_root-kernelsu.config
+          echo "--- Mint root config fragment (before)"; cat "$cfg" || true
+          [ -n "$(tail -c1 "$cfg")" ] && echo >> "$cfg"
+          set_cfg() { sed -i "/^CONFIG_$1=/d;/^# CONFIG_$1 is not set/d" "$cfg"; echo "CONFIG_$1=$2" >> "$cfg"; }
+          KC=KernelSU/kernel/Kconfig
+          [ -f "$KC" ] || { echo "ERROR: $KC not found"; ls -la KernelSU | head -20; exit 1; }
+          echo "Kconfig probe: $(python3 ../tools/kconfig_probe.py $KC)"
+          coupled=$(python3 ../tools/kconfig_probe.py $KC coupled)
+          set_cfg KSU y
+          guard=manual
+          case "$ROOT" in
+            rksu-stock)
+              : ;;   # RKSU keeps its own hooks; only SUSFS is added below
+            *)
+              if [ "$coupled" = "true" ]; then
+                echo "KSU_SUSFS is the hook-method choice of this driver: SUSFS mode, manual hooks guarded by CONFIG_KSU_SUSFS"
+                guard=susfs
+              else
+                set_cfg KSU_MANUAL_HOOK y
+                for sym in $(python3 ../tools/kconfig_probe.py $KC list auto_hooks); do echo "enable $sym"; set_cfg "$sym" y; done
+              fi ;;
+          esac
+          if python3 ../tools/kconfig_probe.py $KC has KSU_SUSFS; then set_cfg KSU_SUSFS y; else echo "WARN: driver Kconfig has no KSU_SUSFS symbol"; fi
+          for sym in $(python3 ../tools/kconfig_probe.py $KC list susfs_features); do
+            if [ "$sym" = "KSU_SUSFS_SUS_SU" ]; then set_cfg "$sym" n; else echo "enable $sym"; set_cfg "$sym" y; fi
+          done
+          echo "KSU_HOOK_GUARD=$guard" >> "$GITHUB_ENV"
+          echo "--- Mint root config fragment (after)"; cat "$cfg"
 
       - name: Migrate KernelSU hooks
         if: ${{ env.ROOT != 'rksu-stock' }}
         run: |
-          python3 tools/hooks.py "$ROOT" kernel 2>&1 | tee hooks.log
+          KSU_HOOK_GUARD="$KSU_HOOK_GUARD" python3 tools/hooks.py "$ROOT" kernel 2>&1 | tee hooks.log
           cd kernel
           echo "--- remaining ksu references in core files"
           grep -n "ksu_" fs/exec.c fs/open.c fs/stat.c fs/read_write.c kernel/reboot.c kernel/sys.c drivers/input/input.c 2>/dev/null | head -60 || true
-          git diff --stat | tail -15 || true
+          git diff --stat | tail -25 || true
 
       - name: Build kernel
+        if: ${{ env.DRY_RUN != 'true' }}
         working-directory: kernel
         run: |
           set -o pipefail
@@ -440,9 +620,10 @@ jobs:
           ./build.sh $flags 2>&1 | tee build.log
 
       - name: Upload zip
+        if: ${{ env.DRY_RUN != 'true' }}
         uses: actions/upload-artifact@v4
         with:
-          name: Re-Mint-${{ env.ROOT }}-${{ env.SELINUX }}-${{ env.VARIANT }}
+          name: Re-Mint-${{ env.ROOT }}-susfs-${{ env.SELINUX }}-${{ env.VARIANT }}
           path: kernel/out/*.zip
           if-no-files-found: error
 
@@ -450,8 +631,11 @@ jobs:
         if: ${{ always() }}
         uses: actions/upload-artifact@v4
         with:
-          name: build-log-${{ env.ROOT }}
+          name: logs-${{ env.ROOT }}
           path: |
             kernel/build.log
             hooks.log
+            susfs.log
+            susfs_*.log
+            susfs_rejects/
           if-no-files-found: ignore

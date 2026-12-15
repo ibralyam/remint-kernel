@@ -2,7 +2,7 @@
 """KernelSU hook migration for the Mint 4.14 source tree.
 
 usage: hooks.py <root> <kernel_dir>
-  root = kernelsu-next | bakasu
+  root = kernelsu-next | bakasu | resukisu | sukisu-nova  (the last three share the BakaSU style hooks)
 
 kernelsu-next  keep Mint's classic hooks, make sure the sys_reboot hook exists
                (KernelSU-Next legacy refuses to build without it).
@@ -160,7 +160,12 @@ def patch_file(path, steps, strip=True):
     wr(path, src)
 
 
-H = "#ifdef CONFIG_KSU_MANUAL_HOOK\n"
+# KSU_HOOK_GUARD=susfs : the driver's Kconfig makes KSU_SUSFS the hook-method choice, so the
+# inserted hooks must also be active when only CONFIG_KSU_SUSFS is selected.
+if os.environ.get("KSU_HOOK_GUARD") == "susfs":
+    H = "#if defined(CONFIG_KSU_MANUAL_HOOK) || defined(CONFIG_KSU_SUSFS)\n"
+else:
+    H = "#ifdef CONFIG_KSU_MANUAL_HOOK\n"
 E = "#endif\n"
 
 # ------------------------------------------------------------------ bakasu
@@ -257,7 +262,7 @@ def do_next():
             print("  %-26s %s" % (p, ", ".join(names) or "-"))
 
 
-if root == "bakasu":
+if root in ("bakasu", "resukisu", "sukisu-nova"):
     do_bakasu()
 elif root == "kernelsu-next":
     do_next()
