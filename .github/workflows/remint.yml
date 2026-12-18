@@ -453,7 +453,7 @@ jobs:
             if [ -n "$rej" ]; then
               echo "[$label] rejected hunks in:"; echo "$rej"
               ( cd "$dir" && for r in $rej; do mkdir -p "$W/susfs_rejects/$label/$(dirname "$r")"; mv "$r" "$W/susfs_rejects/$label/$r"; done )
-    for r in $rej; do echo "----- reject: $label/$r"; head -60 "$W/susfs_rejects/$label/$r" 2>/dev/null; done
+          for r in $rej; do echo "----- reject: $label/$r"; head -60 "$W/susfs_rejects/$label/$r" 2>/dev/null; done
               fail=1
             elif [ $rc -ne 0 ]; then
               fail=1
