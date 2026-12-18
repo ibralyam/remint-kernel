@@ -227,12 +227,34 @@ def do_bakasu():
     patch_file("fs/stat.c", [("stat + newfstat ret hooks", stat_steps)])
     patch_file("fs/read_write.c", [("sys_read hook", read_steps)])
     patch_file("kernel/reboot.c", [("sys_reboot hook", reboot_steps)])
-    for p in ("kernel/sys.c", "drivers/input/input.c"):
-        if os.path.exists(p):
-            s, n = strip_ksu_blocks(rd(p))
-            if n:
-                wr(p, s)
-                log("OK", "%s: removed %d old KSU block(s) (setuid/input now use the AUTO hooks)" % (p, n))
+    chk2 = "KernelSU/kernel/tools/inline_hook_check.mk"
+    inline_sys = os.path.exists(chk2) and "ksu_handle_setresuid" in rd(chk2)
+    if inline_sys:
+        def setuid_steps(src):
+            ext = (H + decl("ksu_handle_setresuid", "int", "uid_t ruid, uid_t euid, uid_t suid", 3) + E + "\n")
+            hdr = r"(?m)^SYSCALL_DEFINE3\(setresuid, uid_t, ruid, uid_t, euid, uid_t, suid\)"
+            src, a = insert_before_header(src, hdr, ext)
+            src, b = insert_in_func(src, hdr, r"\tkruid = make_kuid\(ns, ruid\);",
+                                    H + "\tksu_handle_setresuid(ruid, euid, suid);\n" + E + "\n")
+            return src, a and b
+
+        def input_steps(src):
+            ext = (H + decl("ksu_handle_input_handle_event", "int", "unsigned int *type, unsigned int *code, int *value", 3) + E + "\n")
+            hdr = r"(?m)^void input_event\(struct input_dev \*dev,"
+            src, a = insert_before_header(src, hdr, ext)
+            src, b = insert_in_func(src, hdr, r"\tif \(is_event_supported\(type, dev->evbit, EV_MAX\)\) \{",
+                                    H + "\tksu_handle_input_handle_event(&type, &code, &value);\n" + E + "\n")
+            return src, a and b
+
+        patch_file("kernel/sys.c", [("setresuid hook", setuid_steps)])
+        patch_file("drivers/input/input.c", [("input_event hook", input_steps)])
+    else:
+        for p in ("kernel/sys.c", "drivers/input/input.c"):
+            if os.path.exists(p):
+                s, n = strip_ksu_blocks(rd(p))
+                if n:
+                    wr(p, s)
+                    log("OK", "%s: removed %d old KSU block(s) (setuid/input now use the AUTO hooks)" % (p, n))
 
 
 # ------------------------------------------------------------ sys_reboot hook
