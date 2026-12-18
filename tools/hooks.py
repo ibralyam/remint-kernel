@@ -202,14 +202,19 @@ def do_bakasu():
         return src, a and b and c
 
     def read_steps(src):
-        if not any("ksu_init_rc_hook" in rd(os.path.join(dp, f)) for dp, _, fs in os.walk("KernelSU/kernel")
-                   for f in fs if f.endswith(".c")):
-            log("WARN", "driver does not define ksu_init_rc_hook")
-        ext = (H + "extern bool ksu_init_rc_hook __read_mostly;\n"
-               + decl("ksu_handle_sys_read", "int", "unsigned int fd, char __user **buf_ptr, size_t *count_ptr", 3)
-               + E + "\n")
+        chk = "KernelSU/kernel/tools/inline_hook_check.mk"
+        new_style = os.path.exists(chk) and "check_ksu_hook_incompatible,ksu_init_rc_hook" in rd(chk)
         hdr = r"(?m)^SYSCALL_DEFINE3\(read, unsigned int, fd, char __user \*, buf, size_t, count\)"
-        call = H + "\tif (unlikely(ksu_init_rc_hook))\n\t\tksu_handle_sys_read(fd, &buf, &count);\n" + E
+        if new_style:
+            log("OK", "driver handles init.rc itself: sys_read hook without ksu_init_rc_hook")
+            ext = (H + decl("ksu_handle_sys_read", "int", "unsigned int fd, char __user **buf_ptr, size_t *count_ptr", 3)
+                   + E + "\n")
+            call = H + "\tksu_handle_sys_read(fd, &buf, &count);\n" + E
+        else:
+            ext = (H + "extern bool ksu_init_rc_hook __read_mostly;\n"
+                   + decl("ksu_handle_sys_read", "int", "unsigned int fd, char __user **buf_ptr, size_t *count_ptr", 3)
+                   + E + "\n")
+            call = H + "\tif (unlikely(ksu_init_rc_hook))\n\t\tksu_handle_sys_read(fd, &buf, &count);\n" + E
         src, a = insert_before_header(src, hdr, "\n" + ext)
         src, b = insert_in_func(src, hdr, r"\tif \(f\.file\) \{", call)
         return src, a and b
