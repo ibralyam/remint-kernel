@@ -25,6 +25,10 @@ run_patch() {   # <dir> <patchfile> <label>
   ( cd "$dir" && patch -p1 -F3 --no-backup-if-mismatch < "$pf" > "$W/susfs_$label.log" 2>&1 ); local rc=$?
   echo "[$label] dry-run rc=$drc, apply rc=$rc"
   grep -E "FAILED|rejects|Hunk #[0-9]+ FAILED|can't find file" "$W/susfs_$label.log" | head -40
+  local rej0="$dir/fs/namespace.c.rej"
+  if [ "$label" = "kernel" ] && [ -f "$rej0" ] && [ -f "$W/tools/fix_namespace.py" ]; then
+    if python3 -I "$W/tools/fix_namespace.py" "$dir" "$rej0"; then rm -f "$rej0" "$dir/fs/namespace.c.orig"; fi
+  fi
   local rej; rej=$(cd "$dir" && find . -name '*.rej' | head -100)
   if [ -n "$rej" ]; then
     echo "[$label] rejected hunks in:"; echo "$rej"

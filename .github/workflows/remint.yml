@@ -421,6 +421,35 @@ jobs:
               sys.exit(0)
           print(json.dumps(out))
           PYEOF2
+          cat > tools/fix_namespace.py <<'PYEOF3'
+          import sys, re, os
+          k, rej = sys.argv[1], sys.argv[2]
+          p = os.path.join(k, "fs/namespace.c")
+          s = open(p, encoding="utf-8", errors="surrogateescape").read()
+          if "susfs_def.h" in s:
+              print("fix_namespace: already patched"); sys.exit(0)
+          groups, cur = [], None
+          for ln in open(rej, encoding="utf-8", errors="surrogateescape").read().split("\n"):
+              if ln.startswith("@@"):
+                  if groups or cur: break
+                  continue
+              if ln.startswith("+") and not ln.startswith("+++"):
+                  if cur is None: cur = []; groups.append(cur)
+                  cur.append(ln[1:])
+              else:
+                  cur = None
+          if len(groups) != 2:
+              print("fix_namespace: unexpected reject layout (%d groups)" % len(groups)); sys.exit(1)
+          a1 = "#include <linux/sched/task.h>\n"
+          a2 = "/* Maximum number of mounts in a mount namespace */\n"
+          if s.count(a1) != 1 or s.count(a2) != 1:
+              print("fix_namespace: anchors not found"); sys.exit(1)
+          g1 = "\n".join(groups[0]) + "\n"
+          g2 = "\n".join(groups[1]).rstrip("\n") + "\n\n"
+          s = s.replace(a1, a1 + g1, 1).replace(a2, g2 + a2, 1)
+          open(p, "w", encoding="utf-8", errors="surrogateescape").write(s)
+          print("fix_namespace: applied the rejected hunk by hand")
+          PYEOF3
           cat > tools/apply_susfs.sh <<'SHEOF'
           #!/usr/bin/env bash
           # usage: apply_susfs.sh <kernel_dir> <root> <susfs_repo> <susfs_ref> <strict:true|false>
@@ -449,6 +478,10 @@ jobs:
             ( cd "$dir" && patch -p1 -F3 --no-backup-if-mismatch < "$pf" > "$W/susfs_$label.log" 2>&1 ); local rc=$?
             echo "[$label] dry-run rc=$drc, apply rc=$rc"
             grep -E "FAILED|rejects|Hunk #[0-9]+ FAILED|can't find file" "$W/susfs_$label.log" | head -40
+            local rej0="$dir/fs/namespace.c.rej"
+            if [ "$label" = "kernel" ] && [ -f "$rej0" ] && [ -f "$W/tools/fix_namespace.py" ]; then
+              if python3 -I "$W/tools/fix_namespace.py" "$dir" "$rej0"; then rm -f "$rej0" "$dir/fs/namespace.c.orig"; fi
+            fi
             local rej; rej=$(cd "$dir" && find . -name '*.rej' | head -100)
             if [ -n "$rej" ]; then
               echo "[$label] rejected hunks in:"; echo "$rej"
@@ -478,7 +511,7 @@ jobs:
           exit 0
           SHEOF
           chmod +x tools/apply_susfs.sh
-          python3 -m py_compile tools/hooks.py tools/kconfig_probe.py
+          python3 -m py_compile tools/hooks.py tools/kconfig_probe.py tools/fix_namespace.py
           bash -n tools/apply_susfs.sh
 
       - name: Clone Mint source
