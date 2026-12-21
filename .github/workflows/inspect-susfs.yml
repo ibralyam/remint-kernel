@@ -5,19 +5,34 @@ jobs:
   inspect:
     runs-on: ubuntu-22.04
     steps:
-      - name: Branches and versions
+      - name: Fetch sources
         run: |
-          git ls-remote --heads https://gitlab.com/simonpunk/susfs4ksu.git | awk '{print $2}' | sed 's#refs/heads/##'
-          for b in kernel-4.14 kernel-4.19 gki-android12-5.10; do
-            rm -rf s_$b; git clone -q --depth 1 -b $b https://gitlab.com/simonpunk/susfs4ksu.git s_$b 2>&1 | tail -1 || continue
-            [ -d s_$b ] || continue
-            echo "=== $b: $(git -C s_$b log -1 --format='%h %ad %s' --date=short)"
-            ls s_$b s_$b/kernel_patches 2>/dev/null | head -30
-            grep -rh "define SUSFS_VERSION" s_$b | head -2
+          git clone -q --depth 1 -b kernel-4.14 https://gitlab.com/simonpunk/susfs4ksu.git s414
+          git clone -q --depth 1 -b gki-android12-5.10 https://gitlab.com/simonpunk/susfs4ksu.git s510
+          git clone -q --depth 1 -b android-14.0 https://github.com/FreshROMs/android_kernel_samsung_exynos9610_mint.git mint
+          for b in legacy-susfs-v2 legacy-susfs; do git clone -q --depth 1 -b $b https://github.com/sidex15/KernelSU-Next.git ksn_$b; done
+          git clone -q --depth 1 -b legacy https://github.com/KernelSU-Next/KernelSU-Next.git ksn_legacy
+          ls s510/kernel_patches s510/kernel_patches/*; ls s414/kernel_patches/*
+      - name: API compatibility of the driver with each SUSFS header
+        run: |
+          for d in ksn_legacy-susfs-v2 ksn_legacy-susfs; do
+            echo "=== driver $d: $(grep -rh 'SUSFS_VERSION' $d/kernel | head -1)"
+            grep -rhoE "\bsusfs_[a-z0-9_]+\b" $d/kernel --include=*.c --include=*.h | sort -u > $d.sym
+            wc -l < $d.sym
+            for h in s414 s510; do
+              H=$(find $h/kernel_patches -name susfs.h | head -1)
+              miss=0; for s in $(cat $d.sym); do grep -q "$s" $H $(dirname $H)/susfs_def.h 2>/dev/null || { echo "  missing in $h: $s"; miss=$((miss+1)); }; done
+              echo "  $d vs $h: $miss missing"
+            done
           done
-          echo "=== tags"; git ls-remote --tags https://gitlab.com/simonpunk/susfs4ksu.git | awk '{print $2}' | sed 's#refs/tags/##' | tail -10
-      - name: Which hooks does 4.14 patch touch
+      - name: Dry apply SUSFS patches to Mint
         run: |
-          cd s_kernel-4.14
-          for f in kernel_patches/50_add_susfs_in_kernel-*.patch; do echo "== $f"; grep -E '^diff --git' $f | awk '{print $3}'; done
-          git log --format='%h %ad %s' --date=short | head -8
+          for v in s414/kernel_patches/50_add_susfs_in_kernel-4.14.patch s510/kernel_patches/50_add_susfs_in_gki-android12-5.10.patch; do
+            echo "##### $v"
+            rm -rf m && cp -r mint m && cd m
+            cp -r ../$(dirname $v)/fs/* fs/ 2>/dev/null; cp -r ../$(dirname $v)/include/linux/* include/linux/ 2>/dev/null
+            patch -p1 --no-backup-if-mismatch -F3 < ../$v > ../p.log 2>&1; echo "rc=$?"
+            grep -E "FAILED|can't find|saving rejects" ../p.log | head -60
+            find . -name '*.rej' | head -30
+            cd ..
+          done
