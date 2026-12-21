@@ -650,6 +650,10 @@ jobs:
           case "$ROOT" in
             rksu-stock)
               : ;;   # RKSU keeps its own hooks; only SUSFS is added below
+            kernelsu-next-susfs)
+              # Mint already carries the classic hooks this driver expects (execveat, faccessat, stat,
+              # vfs_read, input). setuid, prctl, rename and devpts go through the LSM hooks (default y).
+              set_cfg KSU_KPROBES_HOOK n ;;
             *)
               if [ "$coupled" = "true" ]; then
                 echo "KSU_SUSFS is the hook-method choice of this driver: SUSFS mode, manual hooks guarded by CONFIG_KSU_SUSFS"
