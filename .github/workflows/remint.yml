@@ -597,6 +597,11 @@ jobs:
               rm -rf KernelSU
               git clone --depth 1 -b "${KSU_REF:-legacy}" https://github.com/KernelSU-Next/KernelSU-Next.git KernelSU
               ;;
+            kernelsu-next-susfs)
+              # KernelSU-Next v1 line with SUSFS built into the driver (cross compatible with SUSFS kernel side v1.5.5 to v1.5.7)
+              rm -rf KernelSU
+              git clone --depth 1 -b "${KSU_REF:-next-susfs_v1.5.5-v1.5.7}" https://github.com/sidex15/KernelSU-Next.git KernelSU
+              ;;
             sukisu-nova)
               rm -rf KernelSU
               git clone --depth 1 -b "${KSU_REF:-builtin}" https://github.com/SukiSU-Nova/SukiSU-Nova.git KernelSU
