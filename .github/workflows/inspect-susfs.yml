@@ -5,18 +5,13 @@ jobs:
   inspect:
     runs-on: ubuntu-22.04
     steps:
-      - name: Compare every sidex15 branch with SUSFS v1.5.5
+      - name: dcache hunk against Mint
         run: |
           git clone -q --depth 1 -b kernel-4.14 https://gitlab.com/simonpunk/susfs4ksu.git s414
-          echo "== v1.5.5 driver patch:"; grep -E '^diff --git' s414/kernel_patches/KernelSU/*.patch | awk '{print $3}'; grep -c '^@@' s414/kernel_patches/KernelSU/*.patch; wc -l s414/kernel_patches/KernelSU/*.patch
-          H=s414/kernel_patches/include/linux/susfs.h
-          for b in legacy legacy-susfs next-non-gki-susfs next-susfs_v1.5.5-v1.5.7 next-manual-v1.5 next-susfs legacy-susfs-v2 stable; do
-            rm -rf d; git clone -q --depth 1 -b $b https://github.com/sidex15/KernelSU-Next.git d 2>/dev/null || { echo "== $b: clone failed"; continue; }
-            echo "=== $b: $(git -C d log -1 --format='%h %ad %s' --date=short)"
-            echo "  susfs refs: $(grep -rli susfs d | wc -l) files"
-            grep -rhoE "\bsusfs_[a-z0-9_]+\b" d --include=*.c --include=*.h | sort -u > u.sym
-            grep -rhE "^[a-z][a-z0-9_ \*]*[ \*]susfs_[a-z0-9_]+\(" d --include=*.c --include=*.h | grep -oE "susfs_[a-z0-9_]+\(" | tr -d '(' | sort -u > d.def
-            n=0; for x in $(comm -23 u.sym d.def); do grep -q "\b$x\b" $H || { n=$((n+1)); echo "    absent in v1.5.5 header: $x"; }; done
-            echo "  absent total: $n"
-            ls d/kernel | head -30 | tr '\n' ' '; echo
-          done
+          git clone -q --depth 1 -b android-14.0 https://github.com/FreshROMs/android_kernel_samsung_exynos9610_mint.git mint
+          cd mint
+          echo "=== Mint fs/dcache.c around the function (unpatched)"
+          grep -n "d_lookup\|__d_lookup_rcu\|__d_lookup(" fs/dcache.c | head
+          sed -n 2200,2250p fs/dcache.c
+          echo "=== patch hunks for dcache.c"
+          awk '/^diff --git a\/fs\/dcache.c/{f=1;print;next} /^diff --git/{f=0} f' ../s414/kernel_patches/50_add_susfs_in_kernel-4.14.patch
