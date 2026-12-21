@@ -5,13 +5,14 @@ jobs:
   inspect:
     runs-on: ubuntu-22.04
     steps:
-      - name: Patched dcache.c
+      - name: Patch hunks that use symbols Mint does not have
         run: |
           git clone -q --depth 1 -b kernel-4.14 https://gitlab.com/simonpunk/susfs4ksu.git s414
           git clone -q --depth 1 -b android-14.0 https://github.com/FreshROMs/android_kernel_samsung_exynos9610_mint.git mint
-          cd mint
-          cp -r ../s414/kernel_patches/fs/. fs/; cp -r ../s414/kernel_patches/include/. include/
-          patch -p1 -F3 --no-backup-if-mismatch < ../s414/kernel_patches/50_add_susfs_in_kernel-4.14.patch > /dev/null 2>&1 || true
-          grep -n "susfs_task_state" fs/dcache.c
-          for n in $(grep -n "susfs_task_state" fs/dcache.c | cut -d: -f1); do echo "----- around $n"; sed -n "$((n-14)),$((n+6))p" fs/dcache.c; done
-          echo "=== function starts"; grep -n "^struct dentry \*__d_lookup\|__d_lookup_rcu_op_compare(" fs/dcache.c
+          P=s414/kernel_patches/50_add_susfs_in_kernel-4.14.patch
+          echo "=== fdinfo.c hunks"
+          awk '/^diff --git a\/fs\/notify\/fdinfo.c/{f=1;print;next} /^diff --git/{f=0} f' $P
+          echo "=== other kernel-version sensitive identifiers in the patch"
+          grep -nE '^\+.*(inotify_mark_user_mask|iterate_dir|mnt_idmap|vfsmount_|idmap|filename_|getname|path_mount)' $P | head -20
+          echo "=== Mint fdinfo.c inotify part"
+          sed -n 55,100p mint/fs/notify/fdinfo.c
