@@ -5,13 +5,13 @@ jobs:
   inspect:
     runs-on: ubuntu-22.04
     steps:
-      - name: dcache hunk against Mint
+      - name: Patched dcache.c
         run: |
           git clone -q --depth 1 -b kernel-4.14 https://gitlab.com/simonpunk/susfs4ksu.git s414
           git clone -q --depth 1 -b android-14.0 https://github.com/FreshROMs/android_kernel_samsung_exynos9610_mint.git mint
           cd mint
-          echo "=== Mint fs/dcache.c around the function (unpatched)"
-          grep -n "d_lookup\|__d_lookup_rcu\|__d_lookup(" fs/dcache.c | head
-          sed -n 2200,2250p fs/dcache.c
-          echo "=== patch hunks for dcache.c"
-          awk '/^diff --git a\/fs\/dcache.c/{f=1;print;next} /^diff --git/{f=0} f' ../s414/kernel_patches/50_add_susfs_in_kernel-4.14.patch
+          cp -r ../s414/kernel_patches/fs/. fs/; cp -r ../s414/kernel_patches/include/. include/
+          patch -p1 -F3 --no-backup-if-mismatch < ../s414/kernel_patches/50_add_susfs_in_kernel-4.14.patch > /dev/null 2>&1 || true
+          grep -n "susfs_task_state" fs/dcache.c
+          for n in $(grep -n "susfs_task_state" fs/dcache.c | cut -d: -f1); do echo "----- around $n"; sed -n "$((n-14)),$((n+6))p" fs/dcache.c; done
+          echo "=== function starts"; grep -n "^struct dentry \*__d_lookup\|__d_lookup_rcu_op_compare(" fs/dcache.c
