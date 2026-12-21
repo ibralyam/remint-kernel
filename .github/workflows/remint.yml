@@ -671,7 +671,7 @@ jobs:
           echo "--- Mint root config fragment (after)"; cat "$cfg"
 
       - name: Migrate KernelSU hooks
-        if: ${{ env.ROOT != 'rksu-stock' }}
+        if: ${{ env.ROOT != 'rksu-stock' && env.ROOT != 'kernelsu-next-susfs' }}
         run: |
           KSU_HOOK_GUARD="$KSU_HOOK_GUARD" python3 tools/hooks.py "$ROOT" kernel 2>&1 | tee hooks.log
           cd kernel
