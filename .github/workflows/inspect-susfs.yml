@@ -1,0 +1,23 @@
+name: Inspect SUSFS
+on:
+  workflow_dispatch:
+jobs:
+  inspect:
+    runs-on: ubuntu-22.04
+    steps:
+      - name: Branches and versions
+        run: |
+          git ls-remote --heads https://gitlab.com/simonpunk/susfs4ksu.git | awk '{print $2}' | sed 's#refs/heads/##'
+          for b in kernel-4.14 kernel-4.19 gki-android12-5.10; do
+            rm -rf s_$b; git clone -q --depth 1 -b $b https://gitlab.com/simonpunk/susfs4ksu.git s_$b 2>&1 | tail -1 || continue
+            [ -d s_$b ] || continue
+            echo "=== $b: $(git -C s_$b log -1 --format='%h %ad %s' --date=short)"
+            ls s_$b s_$b/kernel_patches 2>/dev/null | head -30
+            grep -rh "define SUSFS_VERSION" s_$b | head -2
+          done
+          echo "=== tags"; git ls-remote --tags https://gitlab.com/simonpunk/susfs4ksu.git | awk '{print $2}' | sed 's#refs/tags/##' | tail -10
+      - name: Which hooks does 4.14 patch touch
+        run: |
+          cd s_kernel-4.14
+          for f in kernel_patches/50_add_susfs_in_kernel-*.patch; do echo "== $f"; grep -E '^diff --git' $f | awk '{print $3}'; done
+          git log --format='%h %ad %s' --date=short | head -8
