@@ -540,6 +540,38 @@ jobs:
 
           open(path, "w", encoding="utf-8", errors="surrogateescape").write(src)
           PYEOF4
+          cat > tools/fix_fdinfo.py <<'PYEOF5'
+          import os
+          import sys
+
+          # The SUSFS kernel-4.14 patch for fs/notify/fdinfo.c was written for a newer 4.14 stable tree.
+          # On Mint two things break:
+          #   1. inotify_mark_user_mask() does not exist (Mint computes the mask inline).
+          #   2. The label "out_seq_printf:" ends up directly before a declaration ("u32 mask = ..."),
+          #      which is not valid C.
+          # Fix: use the inline expression and declare "mask" at the top of the block.
+
+          path = os.path.join(sys.argv[1], "fs/notify/fdinfo.c")
+          src = open(path, encoding="utf-8", errors="surrogateescape").read()
+          n = 0
+
+          if "inotify_mark_user_mask(mark)" in src:
+              src = src.replace("inotify_mark_user_mask(mark)", "(mark->mask & IN_ALL_EVENTS)")
+              n += 1
+
+          decl = "\t\tu32 mask = mark->mask & IN_ALL_EVENTS;\n"
+          top = "\tif (inode) {\n#ifdef CONFIG_KSU_SUSFS_SUS_MOUNT\n"
+          if decl in src and top in src:
+              src = src.replace(decl, "\t\tmask = mark->mask & IN_ALL_EVENTS;\n", 1)
+              src = src.replace(top, "\tif (inode) {\n\t\tu32 mask;\n#ifdef CONFIG_KSU_SUSFS_SUS_MOUNT\n", 1)
+              n += 1
+          elif decl in src:
+              print("fix_fdinfo: declaration found but the block start differs")
+              sys.exit(1)
+
+          open(path, "w", encoding="utf-8", errors="surrogateescape").write(src)
+          print("fix_fdinfo: %d change(s)" % n)
+          PYEOF5
           cat > tools/apply_susfs.sh <<'SHEOF'
           #!/usr/bin/env bash
           # usage: apply_susfs.sh <kernel_dir> <root> <susfs_repo> <susfs_ref> <strict:true|false>
@@ -576,6 +608,9 @@ jobs:
             if [ "$label" = "kernel" ] && [ -f "$W/tools/fix_dcache.py" ]; then
               python3 -I "$W/tools/fix_dcache.py" "$dir" || fail=1
             fi
+            if [ "$label" = "kernel" ] && [ -f "$W/tools/fix_fdinfo.py" ]; then
+              python3 -I "$W/tools/fix_fdinfo.py" "$dir" || fail=1
+            fi
             local rej; rej=$(cd "$dir" && find . -name '*.rej' | head -100)
             if [ -n "$rej" ]; then
               echo "[$label] rejected hunks in:"; echo "$rej"
@@ -605,7 +640,7 @@ jobs:
           exit 0
           SHEOF
           chmod +x tools/apply_susfs.sh
-          python3 -m py_compile tools/hooks.py tools/kconfig_probe.py tools/fix_namespace.py tools/fix_dcache.py
+          python3 -m py_compile tools/fix_fdinfo.py tools/hooks.py tools/kconfig_probe.py tools/fix_namespace.py tools/fix_dcache.py
           bash -n tools/apply_susfs.sh
 
       - name: Clone Mint source
