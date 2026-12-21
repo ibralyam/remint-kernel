@@ -5,14 +5,15 @@ jobs:
   inspect:
     runs-on: ubuntu-22.04
     steps:
-      - name: Patch hunks that use symbols Mint does not have
+      - name: Patched fdinfo.c
         run: |
           git clone -q --depth 1 -b kernel-4.14 https://gitlab.com/simonpunk/susfs4ksu.git s414
           git clone -q --depth 1 -b android-14.0 https://github.com/FreshROMs/android_kernel_samsung_exynos9610_mint.git mint
-          P=s414/kernel_patches/50_add_susfs_in_kernel-4.14.patch
-          echo "=== fdinfo.c hunks"
-          awk '/^diff --git a\/fs\/notify\/fdinfo.c/{f=1;print;next} /^diff --git/{f=0} f' $P
-          echo "=== other kernel-version sensitive identifiers in the patch"
-          grep -nE '^\+.*(inotify_mark_user_mask|iterate_dir|mnt_idmap|vfsmount_|idmap|filename_|getname|path_mount)' $P | head -20
-          echo "=== Mint fdinfo.c inotify part"
-          sed -n 55,100p mint/fs/notify/fdinfo.c
+          P=$PWD/s414/kernel_patches/50_add_susfs_in_kernel-4.14.patch
+          cd mint
+          cp -r ../s414/kernel_patches/fs/. fs/; cp -r ../s414/kernel_patches/include/. include/
+          patch -p1 -F3 --no-backup-if-mismatch < $P > /dev/null 2>&1 || true
+          echo "=== patched fdinfo.c 95-165"
+          sed -n 95,165p fs/notify/fdinfo.c
+          echo "=== patch hunk tail"
+          awk '/^diff --git a\/fs\/notify\/fdinfo.c/{f=1;next} /^diff --git/{f=0} f' $P | sed -n 60,110p
