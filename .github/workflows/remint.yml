@@ -9,7 +9,7 @@ on:
         description: "Root method built into the kernel"
         type: choice
         default: rksu-stock
-        options: [rksu-stock, kernelsu-next, sukisu-nova, resukisu, bakasu]
+        options: [rksu-stock, kernelsu-next, kernelsu-next-susfs, sukisu-nova, resukisu, bakasu]
       ksu_ref:
         description: "Override the root repo ref (branch/tag/commit). Empty = recommended default"
         default: ""
