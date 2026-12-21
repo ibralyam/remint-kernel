@@ -16,23 +16,26 @@ jobs:
       - name: API compatibility of the driver with each SUSFS header
         run: |
           for d in ksn_legacy-susfs-v2 ksn_legacy-susfs; do
-            echo "=== driver $d: $(grep -rh 'SUSFS_VERSION' $d/kernel | head -1)"
             grep -rhoE "\bsusfs_[a-z0-9_]+\b" $d/kernel --include=*.c --include=*.h | sort -u > $d.sym
-            wc -l < $d.sym
+            grep -rhE "^[a-z][a-z0-9_ \*]*[ \*]susfs_[a-z0-9_]+\(" $d/kernel --include=*.c --include=*.h | grep -oE "susfs_[a-z0-9_]+\(" | tr -d '(' | sort -u > $d.def
+            echo "=== driver $d: used $(wc -l < $d.sym), defined in driver $(wc -l < $d.def)"
             for h in s414 s510; do
               H=$(find $h/kernel_patches -name susfs.h | head -1)
-              miss=0; for s in $(cat $d.sym); do grep -q "$s" $H $(dirname $H)/susfs_def.h 2>/dev/null || { echo "  missing in $h: $s"; miss=$((miss+1)); }; done
-              echo "  $d vs $h: $miss missing"
+              cat $H $(dirname $H)/susfs_def.h > $h.hdr 2>/dev/null || cat $H > $h.hdr
+              echo "  --- need from kernel side, absent in $h header:"
+              for x in $(comm -23 $d.sym $d.def); do grep -q "\b$x\b" $h.hdr || echo "    $x"; done
             done
           done
       - name: Dry apply SUSFS patches to Mint
         run: |
+          set +e
           for v in s414/kernel_patches/50_add_susfs_in_kernel-4.14.patch s510/kernel_patches/50_add_susfs_in_gki-android12-5.10.patch; do
             echo "##### $v"
             rm -rf m && cp -r mint m && cd m
-            cp -r ../$(dirname $v)/fs/* fs/ 2>/dev/null; cp -r ../$(dirname $v)/include/linux/* include/linux/ 2>/dev/null
+            D=../$(dirname $v)
+            cp -r $D/fs/. fs/ 2>/dev/null; cp -r $D/include/. include/ 2>/dev/null
             patch -p1 --no-backup-if-mismatch -F3 < ../$v > ../p.log 2>&1; echo "rc=$?"
-            grep -E "FAILED|can't find|saving rejects" ../p.log | head -60
-            find . -name '*.rej' | head -30
+            grep -E "FAILED|can't find|saving rejects" ../p.log | head -80
+            find . -name '*.rej' | head -40
             cd ..
           done
