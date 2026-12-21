@@ -30,6 +30,9 @@ run_patch() {   # <dir> <patchfile> <label>
   if [ "$label" = "kernel" ] && [ -f "$rej0" ] && [ -f "$W/tools/fix_namespace.py" ]; then
     if python3 -I "$W/tools/fix_namespace.py" "$dir" "$rej0"; then rm -f "$rej0" "$dir/fs/namespace.c.orig"; fixed=1; fi
   fi
+  if [ "$label" = "kernel" ] && [ -f "$W/tools/fix_dcache.py" ]; then
+    python3 -I "$W/tools/fix_dcache.py" "$dir" || fail=1
+  fi
   local rej; rej=$(cd "$dir" && find . -name '*.rej' | head -100)
   if [ -n "$rej" ]; then
     echo "[$label] rejected hunks in:"; echo "$rej"
